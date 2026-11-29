@@ -5,14 +5,32 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import copy
-import fcntl
 import json
 import os
+import platform
 import tempfile
 import threading
 from pathlib import Path
 
 from .model import GuestsError
+
+if platform.system() == "Windows":
+    import msvcrt
+
+    def _flock_ex(lock):
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+
+    def _flock_un(lock):
+        msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _flock_ex(lock):
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+
+    def _flock_un(lock):
+        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 def private_dir(path):
@@ -35,11 +53,14 @@ def atomic_private(path, data):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp, path)
-        dfd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+        # Fsync the parent directory after the rename for durability. POSIX-only:
+        # Windows cannot open a directory via os.open, so skip the fsync there.
+        if platform.system() != "Windows":
+            dfd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
@@ -88,7 +109,7 @@ class Ledger:
     def transaction(self):
         with self._thread_lock, open(self.root / ".mutation.lock", "a+b") as lock:
             os.chmod(self.root / ".mutation.lock", 0o600)
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            _flock_ex(lock)
             held = getattr(self._open, "value", None)
             try:
                 value = self._context.copy().run(self.state.get, "access", None)
@@ -107,7 +128,7 @@ class Ledger:
                 self._context.copy().run(self.state.set, "access", value)
             finally:
                 self._open.value = held
-                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                _flock_un(lock)
 
     def snapshot(self):
         with self.transaction() as value:
